@@ -1,0 +1,351 @@
+x-base: &base
+  restart: "no"
+  env_file:
+    - stack.env
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-watchtower-enabled: &wt
+  <<: *base
+  labels:
+    com.centurylinklabs.watchtower.enable: "true"
+
+x-bridge: &bridge
+  network_mode: bridge
+
+x-linuxserver-env: &linuxserver_env
+  PGID: "1001"
+
+# -----------------------------
+# Healthcheck templates
+# -----------------------------
+x-healthcheck-default: &hc_default
+  interval: 30s
+  timeout: 10s
+  retries: 3
+
+services:
+  watchtower:
+    <<: [*wt, *bridge]
+    image: containrrr/watchtower:latest
+    container_name: watchtower
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      WATCHTOWER_LABEL_ENABLE: "1"
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "/watchtower", "--health-check"]
+
+  jackett:
+    <<: [*wt, *bridge]
+    image: ghcr.io/linuxserver/jackett:latest
+    container_name: jackett
+    environment:
+      <<: *linuxserver_env
+      PUID: "1005"
+      AUTO_UPDATE: "true"
+    volumes:
+      - /volume1/Docker/jackett:/config
+      - /volume1/Downloads/TorrentWatch:/downloads
+    ports:
+      - "9117:9117"
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "pgrep", "-f", "/app/Jackett/jackett"]
+
+  flaresolverr:
+    <<: [*wt, *bridge]
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    environment:
+      LOG_LEVEL: ${FLARESOLVERR_LOG_LEVEL:-info}
+      LOG_HTML: ${FLARESOLVERR_LOG_HTML:-false}
+      CAPTCHA_SOLVER: ${FLARESOLVERR_CAPTCHA_SOLVER:-none}
+    ports:
+      - "${FLARESOLVERR_PORT:-8191}:8191"
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "curl", "-f", "http://localhost:8191/health"]
+
+  transmission:
+    <<: *wt
+    image: ghcr.io/linuxserver/transmission:latest
+    container_name: transmission
+    networks:
+      demilitarizedNet:
+        ipv4_address: 10.26.6.195
+    dns:
+      - 10.26.6.193
+    environment:
+      <<: *linuxserver_env
+      PUID: "1020"
+    volumes:
+      - /volume1/Docker/transmission/config:/config
+      - /volume1/Downloads/Transmission:/downloads
+      - /volume1/Downloads/TorrentWatch:/watch
+    ports:
+      - "9091:9091"
+      - "51413:51413"
+      - "51413:51413/udp"
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "curl", "-f", "http://localhost:9091/"]
+
+  calibre-web:
+    <<: *wt
+    image: ghcr.io/linuxserver/calibre-web:latest
+    container_name: calibre-web
+    networks:
+      demilitarizedNet:
+        ipv4_address: 10.26.6.198
+    environment:
+      <<: *linuxserver_env
+      PUID: "1019"
+      DOCKER_MODS: linuxserver/mods:universal-calibre
+      OAUTHLIB_RELAX_TOKEN_SCOPE: "1"
+    volumes:
+      - /volume1/Docker/calibre-web:/config
+      - "/volume2/Media/Calibre/Biblioteca de calibre:/books"
+    ports:
+      - "8083:8083"
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "curl", "-f", "http://localhost:8083"]
+
+  unpackerr:
+    <<: [*wt, *bridge]
+    image: golift/unpackerr:latest
+    container_name: unpackerr
+    user: "1020:1001"
+    depends_on:
+      - transmission
+    volumes:
+      - /volume1/Downloads/Transmission:/downloads
+      - /volume1/Docker/unpackerr:/config
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "/unpackerr", "--version"]
+
+  emby-telegram-notifier:
+    <<: [*wt, *bridge]
+    image: fahmula/emby-telegram-notifier
+    container_name: emby-telegram-notifier
+    ports:
+      - "5000:5000"
+    environment:
+      EMBY_BASE_URL: ${EMBY_BASE_URL}
+      SEASON_ADDED_WITHIN_X_DAYS: "7"
+      EPISODE_PREMIERED_WITHIN_X_DAYS: "3"
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:5000 | grep -qE '^(200|404)$'"]
+
+  file-server:
+    <<: [*wt, *bridge]
+    image: halverneus/static-file-server
+    container_name: file-server
+    ports:
+      - "1122:8080"
+    environment:
+      PUID: "1000"
+      PGID: "100"
+      FOLDER: /content
+    volumes:
+      - /volume1/Public/Uploads:/content
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "/serve", "--version"]
+
+  vaultwarden:
+    <<: [*wt, *bridge]
+    image: vaultwarden/server:latest
+    container_name: vaultwarden
+    ports:
+      - "1123:80"
+    environment:
+      PUID: "1023"
+      PGID: "100"
+      SIGNUPS_ALLOWED: "false"
+    volumes:
+      - /volume1/Docker/vaultwarden:/data
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "curl", "-f", "http://localhost/alive"]
+
+  elplanscrapper:
+    <<: [*base, *bridge]
+    image: harbor.maciamira.es/library/elplanscrapper:latest
+    container_name: elplanscrapper
+    environment:
+      SCHEDULED_TIME: "05:00"
+      OUTPUT_DIRECTORY: /app/data
+    volumes:
+      - /volume1/Automation/elPlanScrapper:/app/data
+    healthcheck:
+      <<: *hc_default
+      interval: 1m
+      test: ["CMD", "pgrep", "-f", "/app/entrypoint.sh"]
+
+  mailserver:
+    <<: *wt
+    image: ghcr.io/docker-mailserver/docker-mailserver:latest
+    container_name: mailserver
+    hostname: mail.maciamira.es
+    networks:
+      demilitarizedNet:
+        ipv4_address: 10.26.6.196
+    ports:
+      - "25:25"
+      - "465:465"
+      - "587:587"
+      - "993:993"
+    volumes:
+      - /volume1/Docker/dms/mail-data/:/var/mail/
+      - /volume1/Docker/dms/mail-state/:/var/mail-state/
+      - /volume1/Docker/dms/mail-logs/:/var/log/mail/
+      - /volume1/Docker/dms/config/:/tmp/docker-mailserver/
+      - /volume1/Docker/certs/:/tmp/dms/custom-certs/:ro
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      ENABLE_RSPAMD: "0"
+      ENABLE_CLAMAV: "1"
+      ENABLE_FAIL2BAN: "1"
+      SPOOF_PROTECTION: "1"
+      SSL_TYPE: manual
+      SSL_CERT_PATH: /tmp/dms/custom-certs/fullchain.cer
+      SSL_KEY_PATH: /tmp/dms/custom-certs/maciamira.es.key
+      POSTFIX_MESSAGE_SIZE_LIMIT: "50240000"
+      USER_ID: "1001"
+      GROUP_ID: "100"
+    cap_add:
+      - NET_ADMIN
+    healthcheck:
+      <<: *hc_default
+      timeout: 15s
+      start_period: 1m
+      test: ["CMD-SHELL", "supervisorctl status | grep -vqE 'STOPPED|EXITED|FATAL'"]
+
+  emule:
+    image: darioragusa/emule
+    container_name: emule
+    networks:
+      demilitarizedNet:
+        ipv4_address: 10.26.6.197
+    environment:
+      - UID=amule
+      - GID=users
+      - DISPLAY_WIDTH=1024
+      - DISPLAY_HEIGHT=768
+      - SLEEP_SECONDS=5
+      - EMULE_MAX_UPLOAD=65536
+      - EMULE_TCP_PORT=22456
+      - EMULE_UDP_PORT=22466
+      - EMULE_LANGUAGE=1033
+      - EMULE_CAP_UPLOAD=65536
+      - EMULE_CAP_DOWNLOAD=65536
+      - EMULE_RECONNECT=1
+      - EMULE_UPDATE_FROM_SERVER=1
+    ports:
+      - "4711:4711"
+      - "22456:22456"
+      - "22459:22459/udp"
+      - "22466:22466/udp"
+    volumes:
+      - /volume1/Docker/emule:/app/config
+      - /volume1/Downloads/Amule/incoming:/data/download
+      - /volume1/Downloads/Amule/temp:/data/tmp
+    restart: "no"
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "curl", "-f", "http://localhost:4711"]
+
+#  ti-cc-tool:
+#    image: "ckware/ti-cc-tool"
+#    environment:
+#      FIRMWARE_URL: "https://github.com/Koenkk/Z-Stack-firmware/releases/download/Z-Stack_3.x.0_coordinator_20240710/CC1352P2_CC2652P_launchpad_coordinator_20240710.zip"
+#    devices:
+#      - "/dev/ttyUSB0:/dev/ttyUSB0"
+#    command: [ "-ewv", "-p", "/dev/ttyUSB0", "--bootloader-sonoff-usb" ]
+#    user: "0:0"
+
+  zeronet:
+    <<: *base
+    image: nofish/zeronet
+    container_name: zeronet
+    network_mode: host
+    volumes:
+      - /volume1/Docker/zeronet:/root/data
+    restart: "no"
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "nc", "-z", "127.0.0.1", "43110"]
+
+  couchdb:
+    <<: [*base, *bridge]
+    image: couchdb:3.5.0
+    container_name: couchdb-for-ols
+    user: "1026:1001"
+    environment:
+      COUCHDB_USER: ${COUCHDB_USER}
+      COUCHDB_PASSWORD: ${COUCHDB_PASSWORD}
+    volumes:
+      - /volume1/Docker/couchdb-data:/opt/couchdb/data
+      - /volume1/Docker/couchdb-etc:/opt/couchdb/etc/local.d
+    ports:
+      - "5984:5984"
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD-SHELL", "curl -fs -u ${COUCHDB_USER}:${COUCHDB_PASSWORD} http://localhost:5984/_up | grep -q '\"status\":\"ok\"'"]
+
+  cadvisor:
+    <<: [*base, *bridge]
+    image: gcr.io/cadvisor/cadvisor:latest-ghcr
+    container_name: cadvisor
+    privileged: true
+    devices:
+      - /dev/kmsg:/dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /volume1/.@plugins/AppCentral/docker-ce/docker_lib:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+#      - /var/run/docker.sock:/var/run/docker.sock:ro
+#      - /var/run/docker/containerd/containerd.sock:/run/containerd/containerd.sock:ro
+    ports:
+      - "8085:8080"
+    command:
+      - --housekeeping_interval=30s
+      - --docker_only=true
+      - --store_container_labels=false
+      - --containerd=/var/run/docker/containerd/containerd.sock
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+
+  node_exporter:
+    <<: *base
+    image: quay.io/prometheus/node-exporter:latest
+    container_name: node_exporter
+    network_mode: host
+    pid: host
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host:ro
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/host
+      #- --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($|/)
+    healthcheck:
+      <<: *hc_default
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9100/metrics"]
+
+networks:
+  demilitarizedNet:
+    external: true
